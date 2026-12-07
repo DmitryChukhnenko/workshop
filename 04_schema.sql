@@ -282,12 +282,14 @@ CREATE TABLE stock_operation (
     CONSTRAINT fk_stock_line FOREIGN KEY (receipt_item_id) REFERENCES receipt_item (receipt_item_id) ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB COMMENT='Склад: учёт складских операций';
 
--- Полный возврат однократен. Его идентификатор совпадает с исходным чеком.
+-- Возврат имеет собственный номер; на исходный чек допускается один полный возврат.
 CREATE TABLE sale_return (
-    receipt_id INT NOT NULL,
+    sale_return_id INT NOT NULL AUTO_INCREMENT COMMENT 'Первичный ключ',
+    receipt_id INT NOT NULL COMMENT 'Исходный чек',
     employee_id INT NOT NULL,
     reason VARCHAR(255) NOT NULL,
-    PRIMARY KEY (receipt_id),
+    PRIMARY KEY (sale_return_id),
+    UNIQUE KEY uq_sale_return_receipt (receipt_id),
     CONSTRAINT chk_return_reason CHECK (CHAR_LENGTH(TRIM(reason)) > 0),
     CONSTRAINT fk_return_receipt FOREIGN KEY (receipt_id) REFERENCES receipt (receipt_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     CONSTRAINT fk_return_employee FOREIGN KEY (employee_id) REFERENCES employee (employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT

@@ -134,7 +134,11 @@ INSERT INTO `apartment` (`apartment_id`, `house_id`, `number`) VALUES
     (17, 7, 'Т-ПОМ-17'),
     (18, 8, 'Т-ПОМ-18'),
     (19, 9, 'Т-ПОМ-19'),
-    (20, 10, 'Т-ПОМ-20');
+    (20, 10, 'Т-ПОМ-20'),
+    (21, 1, 'Т-ПОМ-21'),
+    (22, 2, 'Т-ПОМ-22'),
+    (23, 3, 'Т-ПОМ-23'),
+    (24, 4, 'Т-ПОМ-24');
 
 INSERT INTO product(product_id,name,description,sku,barcode) VALUES
     (101,'Штопор складной','Сопутствующий товар: ручной штопор.','ACC-0001','2900000010192'),
@@ -218,6 +222,15 @@ INSERT INTO `employee` (`employee_id`, `surname`, `first_name`, `patronymic`, `b
     (8, 'Учебный-Сотрудник-08', 'Алина', NULL, '1985-01-21', 2, '2024-08-01', NULL, '00090000863', '000000000891', 'ТЕСТ-МК-008', 1, 18, 18),
     (9, 'Учебный-Сотрудник-09', 'Алексей', NULL, '1986-04-22', 1, '2024-09-01', NULL, '00090000964', '000000000964', 'ТЕСТ-МК-009', 1, 19, 19),
     (10, 'Учебный-Сотрудник-10', 'Алина', NULL, '1987-07-23', 2, '2024-10-01', NULL, '00090001057', '000000001069', 'ТЕСТ-МК-010', 1, 20, 20);
+
+-- Некассовый персонал. Номера-заглушки не являются действительными СНИЛС или ИНН.
+INSERT INTO employee (surname, first_name, birth_date, gender, employment_date,
+                      social_insurance_number, tax_id, job_position_id,
+                      registration_apartment_id, residential_apartment_id) VALUES
+    ('Учебный-Сотрудник-11', 'Ирина', '1989-02-11', 2, '2024-06-01', '00000000001', '000000000001', 3, 21, 21),
+    ('Учебный-Сотрудник-12', 'Игорь', '1990-03-12', 1, '2024-07-01', '00000000002', '000000000002', 5, 22, 22),
+    ('Учебный-Сотрудник-13', 'Мария', '1991-04-13', 2, '2024-08-01', '00000000003', '000000000003', 6, 23, 23),
+    ('Учебный-Сотрудник-14', 'Олег', '1992-05-14', 1, '2024-09-01', '00000000004', '000000000004', 10, 24, 24);
 
 INSERT INTO `shop` (`shop_id`, `name`, `apartment_id`) VALUES
 	(1, 'Винлаб — Москва', 1),
@@ -338,21 +351,40 @@ INSERT INTO seed_sale (receipt_id, employee_id, shop_id, client_id, sold_at, bon
     (139, 9, 9, 9, '2026-11-10 15:25:00', 3.00, 9, 9, 3.000, 1499.00, 0, 139, NULL),
     (140, 10, 10, 10, '2026-11-10 17:00:00', 3.00, 10, 10, 1.000, 129.00, 0, 140, NULL);
 
--- 360 дополнительных продаж аксессуаров в десяти магазинах. У 50 покупок
--- оформлен полный возврат через 1–3 дня. Остатки учебного склада № 1 сохранены.
+-- 360 дополнительных чеков: преимущественно вино, затем крепкие напитки и пиво.
+-- Для проверки возвратов оставлены те же 50 чеков только с аксессуарами.
+-- Товар № 1 не добавляем в эту выборку, чтобы сохранить контрольные показатели Q3.
 INSERT INTO seed_sale
 WITH RECURSIVE seq AS (
     SELECT 0 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < 359
-), sample AS (
-    SELECT n, 1 + MOD(n, 10) AS location_id, 101 + MOD(n DIV 10 + MOD(n, 10), 2) AS sku_id,
-           TIMESTAMPADD(MINUTE, 35 * MOD(n, 13), TIMESTAMPADD(DAY, n DIV 10, '2026-09-01 10:00:00')) AS sold_at
+), cohort AS (
+    SELECT n, 1 + MOD(n, 10) AS location_id, n DIV 10 AS day_index,
+           (n <= 343 AND MOD(n, 7) = 0) AS will_return
     FROM seq
+), sample AS (
+    SELECT n, location_id, day_index, will_return,
+           MOD(n + day_index, 5) <> 0 AS has_card,
+           MOD(day_index + 3 * location_id, 10) AS demand_band,
+           TIMESTAMPADD(MINUTE, 35 * MOD(n, 13), TIMESTAMPADD(DAY, day_index, '2026-09-01 10:00:00')) AS sold_at
+    FROM cohort
+), basket AS (
+    SELECT n, location_id, will_return, has_card, sold_at,
+           CASE WHEN will_return OR MOD(n, 17) = 0 THEN 101 + MOD(day_index + location_id - 1, 2)
+                WHEN demand_band < 5 THEN 2 + MOD(2 * day_index + location_id, 3)
+                WHEN demand_band < 8 THEN 5 + MOD(day_index DIV 2 + 2 * location_id, 5)
+                ELSE 10 END AS sku_id
+    FROM sample
 )
-SELECT 1000 + n, location_id, location_id, IF(MOD(n, 5) = 0, NULL, 1 + MOD(n DIV 3, 10)),
-       sold_at, IF(MOD(n, 5) = 0, 0, 3), sku_id, 2, 1 + (MOD(n, 6) = 0),
-       IF(sku_id = 101, 390, 250), CASE WHEN MOD(n, 8) = 0 THEN 10 WHEN MOD(n, 5) = 1 THEN 5 ELSE 0 END,
-       1000 + n, IF(n <= 343 AND MOD(n, 7) = 0, TIMESTAMPADD(DAY, 1 + MOD(n, 3), sold_at), NULL)
-FROM sample;
+SELECT 1000 + n, location_id, location_id, IF(has_card, 1 + MOD(n DIV 3, 10), NULL),
+       sold_at, IF(has_card, 3, 0), sku_id, IF(location_id = 2 AND sku_id < 101, 1, 2),
+       CASE WHEN sku_id = 10 THEN 2 + MOD(n DIV 3, 5)
+            WHEN sku_id BETWEEN 5 AND 9 THEN 1 + (MOD(n, 11) = 0)
+            ELSE 1 + (MOD(n, 6) = 0) END,
+       pp.price, CASE WHEN sku_id < 101 THEN 0 WHEN MOD(n, 8) = 0 THEN 10
+                      WHEN MOD(n, 5) = 1 THEN 5 ELSE 0 END,
+       1000 + n, IF(will_return, TIMESTAMPADD(DAY, 1 + MOD(n, 3), sold_at), NULL)
+FROM basket
+JOIN product_price pp ON pp.product_id = sku_id AND pp.price_date = '2026-09-01 00:00:00';
 
 CREATE TEMPORARY TABLE seed_sale_line (
     receipt_item_id INT NOT NULL PRIMARY KEY,
@@ -373,10 +405,24 @@ SELECT receipt_id, receipt_id, product_id, warehouse_type_id, quantity, unit_pri
 FROM seed_sale;
 
 -- В каждом двенадцатом дополнительном чеке есть второй артикул.
+-- Корзины с возвратом содержат только аксессуары, остальные могут быть смешанными.
 INSERT INTO seed_sale_line
-SELECT receipt_id + 1000, receipt_id, 203 - product_id, warehouse_type_id,
-       1, IF(product_id = 101, 250, 390), 0, IF(product_id = 101, 250, 390), receipt_id + 1000
-FROM seed_sale WHERE receipt_id >= 1000 AND MOD(receipt_id - 1000, 12) = 0;
+WITH extras AS (
+    SELECT receipt_id, shop_id,
+           CASE WHEN product_id IN (101, 102) THEN 203 - product_id
+                WHEN product_id BETWEEN 2 AND 4 AND MOD((receipt_id - 1000) DIV 12, 3) <> 0
+                    THEN 101 + MOD((receipt_id - 1000) DIV 12, 2)
+                WHEN product_id BETWEEN 2 AND 4 THEN 10
+                ELSE 2 + MOD((receipt_id - 1000) DIV 12, 3) END AS sku_id
+    FROM seed_sale WHERE receipt_id >= 1000 AND MOD(receipt_id - 1000, 12) = 0
+), extra_lines AS (
+    SELECT receipt_id, shop_id, sku_id, IF(sku_id = 10, 2, 1) AS quantity
+    FROM extras
+)
+SELECT receipt_id + 1000, receipt_id, sku_id, IF(shop_id = 2 AND sku_id < 101, 1, 2),
+       quantity, pp.price, 0, quantity * pp.price, receipt_id + 1000
+FROM extra_lines
+JOIN product_price pp ON pp.product_id = sku_id AND pp.price_date = '2026-09-01 00:00:00';
 
 INSERT INTO cash_operation (cash_operation_id, operation_type, amount, basis, operation_date)
 SELECT s.receipt_id, 1, SUM(l.amount), CONCAT('Оплата чека №', s.receipt_id), s.sold_at
@@ -480,6 +526,16 @@ INSERT INTO seed_movement
 SELECT 700 + 2 * shop_id + product_id - 101, product_id, shop_id, 2, NULL, 1,
        35 + MOD(shop_id + product_id, 5) * 2, '2026-09-01 08:00:00'
 FROM shop CROSS JOIN product WHERE product_id IN (101, 102);
+
+-- Поставка утром первого дня продажи покрывает весь дополнительный объём с запасом.
+-- В магазине № 2 напитки из дополнительной выборки размещены на складе № 1,
+-- чтобы не менять исходный остаток товара № 2 на складе № 2.
+INSERT INTO seed_movement
+SELECT 800 + 10 * (s.shop_id - 1) + l.product_id, l.product_id, s.shop_id, l.warehouse_type_id, NULL, 1,
+       SUM(l.quantity) + 10 + 2 * MOD(s.shop_id + l.product_id, 5), TIMESTAMP(DATE(MIN(s.sold_at)), '08:00:00')
+FROM seed_sale s JOIN seed_sale_line l ON l.receipt_id = s.receipt_id
+WHERE s.receipt_id >= 1000 AND l.product_id BETWEEN 2 AND 10
+GROUP BY l.product_id, s.shop_id, l.warehouse_type_id;
 
 INSERT INTO seed_movement
 SELECT l.stock_id, l.product_id, s.shop_id, l.warehouse_type_id, l.receipt_item_id, 0, l.quantity, s.sold_at
