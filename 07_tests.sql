@@ -30,6 +30,20 @@ END//
 -- Очистка ограничена созданными этой сессией магазином и карточкой товара.
 CREATE PROCEDURE sp_test_cleanup(IN fixture_shop INT, IN fixture_product INT)
 BEGIN
+    DECLARE saved_safe_updates BOOLEAN DEFAULT @@SESSION.sql_safe_updates;
+    DECLARE payment_ids_created BOOLEAN DEFAULT FALSE;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        IF payment_ids_created THEN
+            DROP TEMPORARY TABLE IF EXISTS workshop_payment_ids;
+        END IF;
+        SET SESSION sql_safe_updates = saved_safe_updates;
+        RESIGNAL;
+    END;
+
+    SET SESSION sql_safe_updates = 0;
     START TRANSACTION;
     DELETE l FROM audit_log l LEFT JOIN period_close p ON p.run_id = l.run_id
         LEFT JOIN receipt r ON r.receipt_id = l.receipt_id
@@ -37,6 +51,7 @@ BEGIN
     DELETE b FROM bonus_operation b JOIN receipt r ON r.receipt_id = b.receipt_id WHERE r.shop_id = fixture_shop;
     CREATE TEMPORARY TABLE workshop_payment_ids AS
         SELECT cash_operation_id FROM receipt WHERE shop_id = fixture_shop;
+    SET payment_ids_created = TRUE;
     DELETE c FROM cash_operation c JOIN receipt r ON r.receipt_id = c.refund_receipt_id WHERE r.shop_id = fixture_shop;
     DELETE FROM stock_operation WHERE shop_id = fixture_shop;
     DELETE sr FROM sale_return sr JOIN receipt r ON r.receipt_id = sr.receipt_id WHERE r.shop_id = fixture_shop;
@@ -44,10 +59,12 @@ BEGIN
     DELETE FROM receipt WHERE shop_id = fixture_shop;
     DELETE FROM cash_operation WHERE cash_operation_id IN (SELECT cash_operation_id FROM workshop_payment_ids);
     DROP TEMPORARY TABLE workshop_payment_ids;
+    SET payment_ids_created = FALSE;
     DELETE FROM period_close WHERE shop_id = fixture_shop;
     DELETE FROM shop WHERE shop_id = fixture_shop;
     DELETE FROM product WHERE product_id = fixture_product;
     COMMIT;
+    SET SESSION sql_safe_updates = saved_safe_updates;
 END//
 
 CREATE PROCEDURE sp_test_run()
@@ -56,10 +73,12 @@ BEGIN
     DECLARE sku_token VARCHAR(64) DEFAULT CONCAT('TEST-', UUID());
     DECLARE fixture_at DATETIME DEFAULT '2026-11-27 12:00:00';
     DECLARE sale_id, sale_cash_id, n INT;
+    DECLARE q2_sales INT DEFAULT 0;
+    DECLARE q2_at DATETIME;
     DECLARE assertion_ok BOOLEAN;
     DECLARE err VARCHAR(128);
-    DECLARE balance DECIMAL(12,3);
-    DECLARE sale_total, sale_bonus, expected_revenue DECIMAL(12,2);
+    DECLARE balance, wine_balance, stopper_balance DECIMAL(12,3);
+    DECLARE sale_total, sale_bonus DECIMAL(12,2);
     DECLARE before_failure JSON;
     DECLARE basket JSON;
 
@@ -78,18 +97,6 @@ BEGIN
     -- Q1-. Несуществующий номер карты не даёт результата.
     SELECT COUNT(*) INTO n FROM `client_card_contacts` WHERE `bonus_card_number` = '0099009999';
     CALL sp_test_assert('Q1-', n = 0, 'По отсутствующему номеру запрос вернул 0 строк');
-
-    -- Q2+. Для точки № 1 сравниваем выручку с независимой суммой чистых оплат.
-    SELECT SUM(c.amount) INTO expected_revenue FROM cash_operation c JOIN receipt r ON r.cash_operation_id = c.cash_operation_id
-    WHERE r.shop_id = 1 AND c.operation_type = 1
-      AND NOT EXISTS (SELECT 1 FROM sale_return v WHERE v.receipt_id = r.receipt_id);
-    SELECT COUNT(*) INTO n FROM `shop_sales_summary`
-    WHERE `shop_id` = 1 AND `receipt_count` >= 5 AND `shop_revenue` = expected_revenue;
-    CALL sp_test_assert('Q2+', n = 1, 'Порог пяти чеков пройден, выручка совпала с суммой чистых оплат');
-
-    -- Q2-. При пороге 1000 чеков магазины не попадают в выборку.
-    SELECT COUNT(*) INTO n FROM `shop_sales_summary` WHERE `receipt_count` >= 1000;
-    CALL sp_test_assert('Q2-', n = 0, 'Магазинов с тысячей чеков нет');
 
     -- Q3+. Повторяем контрольную выборку для ALC-0001 по цене, запасу и продажам.
     SELECT COUNT(*) INTO n FROM `product_sales_summary`
@@ -137,6 +144,23 @@ BEGIN
         (101, fixture_shop, 1, 1, 14, fixture_at - INTERVAL 1 DAY),
         (102, fixture_shop, 2, 1, 8, fixture_at - INTERVAL 1 DAY);
 
+    -- Q2. Пять продаж штопора по 390 руб. вне периода сверки P3.
+    SET q2_at = fixture_at - INTERVAL 1 HOUR;
+    SET basket = JSON_ARRAY(JSON_OBJECT('product_id', 101, 'warehouse_type_id', 1, 'quantity', 1));
+    WHILE q2_sales < 4 DO
+        CALL sp_create_sale(fixture_shop, 1, basket, NULL, q2_at, 0,
+            sale_id, sale_total, balance, sale_bonus);
+        SET q2_sales = q2_sales + 1;
+    END WHILE;
+    SELECT COUNT(*) INTO n FROM shop_sales_summary WHERE shop_id = fixture_shop;
+    CALL sp_test_assert('Q2-', n = 0, 'Магазин с четырьмя чеками отсутствует в отчёте');
+
+    CALL sp_create_sale(fixture_shop, 1, basket, NULL, q2_at, 0,
+        sale_id, sale_total, balance, sale_bonus);
+    SELECT COUNT(*) INTO n FROM shop_sales_summary
+    WHERE shop_id = fixture_shop AND receipt_count = 5 AND shop_revenue = 1950;
+    CALL sp_test_assert('Q2+', n = 1, 'В отчёте пять чеков на общую сумму 1950 руб.');
+
     -- T2+. Прямой расход 1 шт. из 90. Читаем остаток в транзакции и откатываем пробу.
     START TRANSACTION;
     INSERT INTO stock_operation (product_id, shop_id, warehouse_type_id, operation_type, quantity, operation_date)
@@ -181,11 +205,16 @@ BEGIN
                        JSON_OBJECT('product_id', 102, 'warehouse_type_id', 2, 'quantity', 9)),
             1, fixture_at + INTERVAL 1 MINUTE, 3, @unused, @amount, @left_qty, @bonus);
     END;
+    SELECT SUM(IF(operation_type IN (1, 2), quantity, -quantity)) INTO wine_balance
+    FROM stock_operation WHERE shop_id = fixture_shop AND product_id = 1 AND warehouse_type_id = 1;
+    SELECT SUM(IF(operation_type IN (1, 2), quantity, -quantity)) INTO stopper_balance
+    FROM stock_operation WHERE shop_id = fixture_shop AND product_id = 102 AND warehouse_type_id = 2;
     SELECT err = 'Расход превышает остаток на выбранном складе'
+        AND wine_balance = 89 AND stopper_balance = 6
         AND before_failure = JSON_ARRAY((SELECT COUNT(*) FROM receipt), (SELECT COUNT(*) FROM receipt_item),
             (SELECT COUNT(*) FROM cash_operation), (SELECT COUNT(*) FROM stock_operation), (SELECT COUNT(*) FROM bonus_operation))
     INTO assertion_ok;
-    CALL sp_test_assert('P2-', assertion_ok, 'Вторая строка превысила остаток; откатились все записи продажи');
+    CALL sp_test_assert('P2-', assertion_ok, 'Продажа откатилась. На складах осталось 89 ед. вина и 6 пробок');
 
     -- T3+. Изменяем тестовую внутреннюю пару «чек — оплата», затем возвращаем исходную сумму.
     UPDATE receipt SET total_amount = 1275 WHERE receipt_id = sale_id;
@@ -193,6 +222,18 @@ BEGIN
         AND EXISTS (SELECT 1 FROM audit_log WHERE receipt_id = sale_id AND event_code = 'CASH_SYNC')
     INTO assertion_ok;
     CALL sp_test_assert('T3+', assertion_ok, 'Учётная оплата синхронизирована до 1275 руб.; есть событие CASH_SYNC');
+
+    -- P3-. Сначала проверяем отказ при расхождении, затем восстанавливаем сумму.
+    CALL sp_close_period(fixture_at, fixture_at, fixture_shop, NULL, NULL, 'POST',
+        @nr, @nl, @sum, @diff, @errors, @warn);
+    SELECT @nr = 0 AND @errors = 1 AND @diff = 2
+        AND EXISTS (SELECT 1 FROM receipt WHERE receipt_id = sale_id AND period_close_run_id IS NULL)
+        AND EXISTS (SELECT 1 FROM audit_log WHERE receipt_id = sale_id
+                    AND event_code = 'RECEIPT_REJECTED'
+                    AND message_text = 'Расходятся суммы строк, чека или оплаты')
+    INTO assertion_ok;
+    CALL sp_test_assert('P3-', assertion_ok, 'Чек отклонён из-за расхождения 2 руб. В журнале RECEIPT_REJECTED');
+
     UPDATE receipt SET total_amount = 1274 WHERE receipt_id = sale_id;
 
     -- P3+. POST действительно проводит чистый чек, а не только рассчитывает отчёт.
@@ -203,18 +244,6 @@ BEGIN
                     AND a.receipt_id = r.receipt_id AND a.event_code = 'RECEIPT_POSTED' WHERE r.receipt_id = sale_id)
     INTO assertion_ok;
     CALL sp_test_assert('P3+', assertion_ok, 'Проведён один чек на 1274 руб.; две строки, журнал RECEIPT_POSTED');
-
-    SELECT COUNT(*) INTO n FROM period_close WHERE shop_id = fixture_shop;
-    SET err = NULL;
-    BEGIN
-        DECLARE CONTINUE HANDLER FOR SQLSTATE '45000' GET DIAGNOSTICS CONDITION 1 err = MESSAGE_TEXT;
-        CALL sp_close_period(fixture_at, fixture_at, fixture_shop, NULL, NULL, 'OTHER',
-            @nr, @nl, @sum, @diff, @errors, @warn);
-    END;
-    SELECT err = 'Режим должен быть PREVIEW или POST'
-        AND n = (SELECT COUNT(*) FROM period_close WHERE shop_id = fixture_shop)
-    INTO assertion_ok;
-    CALL sp_test_assert('P3-', assertion_ok, 'Неизвестный режим отклонён; нового закрытия нет');
 
     -- T3-. Значение положительное: отказ обязан прийти из T3, не из CHECK.
     SET err = NULL;

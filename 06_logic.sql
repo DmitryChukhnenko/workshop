@@ -25,6 +25,7 @@ ORDER BY c.surname, c.first_name, c.patronymic, c.client_id;
 
 -- Q2. Управляющий: сравнить магазины по чистой выручке и числу чеков.
 -- Сначала считаем товарные количества на чек, иначе JOIN размножит оплату.
+-- В отчёте остаются магазины с пятью и более оплаченными чеками без полного возврата.
 CREATE OR REPLACE SQL SECURITY INVOKER VIEW shop_sales_summary AS
 SELECT s.shop_id, s.name AS shop_name,
        COUNT(*) AS receipt_count,
@@ -40,7 +41,7 @@ LEFT JOIN (
 ) line_totals ON line_totals.receipt_id = r.receipt_id
 WHERE sr.receipt_id IS NULL
 GROUP BY s.shop_id, s.name
-HAVING COUNT(*) > 0;
+HAVING COUNT(*) >= 5;
 
 -- Q3. Владелец и товаровед: спрос, запас и выручка по ассортименту всей сети.
 CREATE OR REPLACE SQL SECURITY INVOKER VIEW `product_sales_summary` AS
@@ -366,7 +367,7 @@ BEGIN
         SELECT pp.price FROM product_price pp
         WHERE pp.product_id = b.product_id AND pp.price_date <= v_sold_at
         ORDER BY pp.price_date DESC LIMIT 1
-    );
+    ) WHERE b.seq BETWEEN 1 AND v_item_count;
     IF EXISTS (SELECT 1 FROM tmp_wine_basket b LEFT JOIN warehouse_type w USING (warehouse_type_id)
                WHERE w.warehouse_type_id IS NULL) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Вид склада не найден';
@@ -381,7 +382,9 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Скидка превышает лимит товара';
     END IF;
 
-    UPDATE tmp_wine_basket SET line_total = ROUND(unit_price * quantity * (100 - discount_percent) / 100, 2);
+    UPDATE tmp_wine_basket
+    SET line_total = ROUND(unit_price * quantity * (100 - discount_percent) / 100, 2)
+    WHERE seq BETWEEN 1 AND v_item_count;
     IF EXISTS (SELECT 1 FROM tmp_wine_basket WHERE line_total <= 0) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'После округления сумма строки должна быть положительной';
     END IF;
@@ -701,5 +704,5 @@ DELIMITER ;
 
 -- После загрузки данных можно выполнить эти три запроса отдельно:
 -- Q1 SELECT * FROM client_card_contacts WHERE bonus_card_number = '0099000001' ORDER BY client_name, email;
--- Q2 SELECT * FROM shop_sales_summary WHERE receipt_count >= 5 ORDER BY shop_revenue DESC, shop_id;
+-- Q2 SELECT * FROM shop_sales_summary ORDER BY shop_revenue DESC, shop_id;
 -- Q3 SELECT * FROM product_sales_summary ORDER BY total_revenue DESC, sku;
